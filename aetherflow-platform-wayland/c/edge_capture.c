@@ -213,7 +213,9 @@ bool
 aether_edge_capture_attach_layer(struct edge_capture *ec,
     struct wl_surface *surface)
 {
-    if (!ec || !surface) return false;
+    /* A NULL output is the zero-output placeholder. Do not ask the
+     * compositor for a layer surface it will never map. */
+    if (!ec || !surface || !ec->output) return false;
 
     /* Use the zwlr prefix from the generated protocol header (protocol-ls-client.h).
      * ZWLR_LAYER_SHELL_V1_LAYER_TOP is the enum value for the top layer. */
@@ -564,8 +566,19 @@ arm_strip(struct edge_capture *ec, AetherWaylandCtx *ctx, uint32_t output_id)
     default: return false;
     }
 
-    ec->output_id = output_id;
+    /* id 0 is VirtualDesktopLayout's fake monitor when wl_output count
+     * is zero. A removed global also misses the lookup. Either way,
+     * get_layer_surface must not run: KWin accepts a NULL output and
+     * then never configures the surface, and the retry loop would stop. */
+    ec->output = NULL;
+    ec->output_id = 0;
+    if (output_id == 0)
+        return false;
     ec->output = aether_wayland_output_by_id(ctx, output_id);
+    if (!ec->output)
+        return false;
+    ec->output_id = output_id;
+
     ec->surface = wl_compositor_create_surface(ctx->compositor);
     if (!ec->surface) return false;
 
@@ -646,9 +659,32 @@ aether_edge_capture_strip_closed(const struct edge_capture *ec)
 }
 
 bool
+aether_edge_capture_rearm_mapped(uint32_t output_id, bool output_bound,
+    uint32_t surf_w, uint32_t surf_h, bool closed)
+{
+    return output_id != 0 && output_bound && !closed && surf_w > 0 && surf_h > 0;
+}
+
+uint32_t
+aether_edge_capture_output_id(const struct edge_capture *ec)
+{
+    return ec ? ec->output_id : 0;
+}
+
+void
+aether_edge_capture_configured_size(const struct edge_capture *ec,
+    uint32_t *width, uint32_t *height)
+{
+    if (width) *width = ec ? ec->surf_w : 0;
+    if (height) *height = ec ? ec->surf_h : 0;
+}
+
+bool
 aether_edge_capture_rearm(struct edge_capture *ec, AetherWaylandCtx *ctx,
     uint32_t output_id)
 {
+    bool output_bound;
+
     if (!ec || !ctx || !ctx->compositor || !ctx->layer_shell) return false;
     ec->layer_shell = ctx->layer_shell;
     ec->shm = ctx->shm;
@@ -657,9 +693,17 @@ aether_edge_capture_rearm(struct edge_capture *ec, AetherWaylandCtx *ctx,
     drop_capture_objects(ec);
     if (!arm_strip(ec, ctx, output_id)) return false;
     /* If the locker is still up, KWin closes this surface before the
-     * round-trip returns and strip_closed is true again. */
+     * round-trip returns. With zero outputs there is no configure at all. */
     if (ctx->display) wl_display_roundtrip(ctx->display);
-    return ec->layer_surface != NULL && !ec->strip_closed;
+    output_bound = aether_wayland_output_by_id(ctx, ec->output_id) != NULL;
+    if (!output_bound) {
+        /* Removed during the round-trip. Do not touch the old wl_output. */
+        ec->output = NULL;
+        ec->output_id = 0;
+    }
+    return ec->layer_surface != NULL
+        && aether_edge_capture_rearm_mapped(ec->output_id, output_bound,
+            ec->surf_w, ec->surf_h, ec->strip_closed);
 }
 
 void

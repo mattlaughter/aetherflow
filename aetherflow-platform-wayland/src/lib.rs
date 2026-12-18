@@ -230,6 +230,25 @@ extern "C" {
     );
     fn aether_edge_capture_strip_closed(ec: *const EdgeCaptureOpaque) -> bool;
     fn aether_edge_capture_rearm(ec: *mut EdgeCaptureOpaque, ctx: *mut CtxOpaque, output_id: u32) -> bool;
+    fn aether_edge_capture_rearm_mapped(
+        output_id: u32,
+        output_bound: bool,
+        surf_w: u32,
+        surf_h: u32,
+        closed: bool,
+    ) -> bool;
+    fn aether_edge_capture_output_id(ec: *const EdgeCaptureOpaque) -> u32;
+    fn aether_edge_capture_configured_size(
+        ec: *const EdgeCaptureOpaque,
+        width: *mut u32,
+        height: *mut u32,
+    );
+    #[cfg(test)]
+    fn aether_wayland_output_epoch_next(
+        epoch: u32,
+        global_add_or_remove: bool,
+        value_changed: bool,
+    ) -> u32;
     // NOTE: aether_edge_capture_is_locked() exists in the C API but isn't
     // needed on the Rust side -- lock/unlock calls are driven entirely by
     // the Enter/Leave trampoline, which doesn't need to query lock state.
@@ -1093,8 +1112,9 @@ mod capture {
     #[derive(Debug)]
     struct CaptureState {
         phase: ArmPhase,
-        /// Set when the strip must be created again. Cleared once a re-arm
-        /// survives the compositor's round-trip.
+        /// Set when the strip must be created again. Cleared only after a
+        /// re-arm binds a real wl_output and the compositor configures a
+        /// non-zero size without closing the surface.
         rearm_needed: bool,
         /// along_bp from the enter that started this episode, so a
         /// compositor-initiated release logs the same field as a peer return.
@@ -1136,6 +1156,43 @@ mod capture {
         }
     }
 
+    fn configured_size(ec: *const EdgeCaptureOpaque) -> (u32, u32) {
+        let mut surf_w = 0u32;
+        let mut surf_h = 0u32;
+        if !ec.is_null() {
+            unsafe { aether_edge_capture_configured_size(ec, &mut surf_w, &mut surf_h) };
+        }
+        (surf_w, surf_h)
+    }
+
+    /// One re-arm attempt. Stays disarmed, with `rearm_needed` set, until
+    /// `aether_edge_capture_rearm_mapped` accepts a real output and a
+    /// non-zero configure. That is what keeps the 500 ms loop running
+    /// through an HDMI drop.
+    fn accept_rearm(
+        state: &mut CaptureState,
+        output_id: u32,
+        output_bound: bool,
+        surf_w: u32,
+        surf_h: u32,
+        closed: bool,
+        c_ok: bool,
+    ) -> bool {
+        let live = c_ok
+            && unsafe {
+                aether_edge_capture_rearm_mapped(output_id, output_bound, surf_w, surf_h, closed)
+            };
+        if live {
+            let (phase, _) = step_capture(state.phase, CaptureSignal::Rearmed);
+            state.phase = phase;
+            state.rearm_needed = false;
+        } else {
+            state.rearm_needed = true;
+            state.phase = ArmPhase::Disarmed;
+        }
+        live
+    }
+
     // ========================================================================
     // C Callback Trampolines (updated for virtual-desktop-layout)
     // ========================================================================
@@ -1147,8 +1204,9 @@ mod capture {
     /// capture readiness.
     const STARTUP_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_millis(150);
 
-    /// While the screen locker is up, KWin closes every new strip. Retry
-    /// slowly until a surface survives, then the next edge crossing captures.
+    /// While the screen locker is up, or the compositor has no real output,
+    /// KWin closes the new strip or never configures it. Retry until a
+    /// round-trip reports a non-zero size on a live wl_output.
     const REARM_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
 
     const BTN_LEFT: u32 = 0x110;
@@ -1767,7 +1825,8 @@ mod capture {
                 };
                 if ok {
                     any_ok = true;
-                    info!(edge = configured_edge_id, "registered edge barrier");
+                    let (surf_w, surf_h) = configured_size(ec);
+                    info!(edge = configured_edge_id, output_id, surf_w, surf_h, "registered edge barrier");
                 } else {
                     warn!(edge = configured_edge_id, "failed to register edge barrier (compositor may not support it)");
                 }
@@ -1875,21 +1934,24 @@ mod capture {
                         let pinned = output_id_for_edge(ctx, configured_edge_id as i32);
                         let ok = unsafe { aether_edge_capture_rearm(edge_ec, ctx, pinned) };
                         let closed = unsafe { aether_edge_capture_strip_closed(edge_ec) };
+                        let bound_id = unsafe { aether_edge_capture_output_id(edge_ec) };
+                        let (surf_w, surf_h) = configured_size(edge_ec);
                         let mut st = cb_ctx.state.lock().unwrap();
-                        if ok && !closed {
-                            let (phase, _) = step_capture(st.phase, CaptureSignal::Rearmed);
-                            st.phase = phase;
-                            st.rearm_needed = false;
+                        if accept_rearm(
+                            &mut st,
+                            bound_id,
+                            bound_id != 0,
+                            surf_w,
+                            surf_h,
+                            closed,
+                            ok,
+                        ) {
                             logged_rearm_failure = false;
                             last_rearm_attempt = std::time::Instant::now() - REARM_BACKOFF;
-                            info!("edge strip re-armed");
-                        } else {
-                            st.rearm_needed = true;
-                            st.phase = ArmPhase::Disarmed;
-                            if !logged_rearm_failure {
-                                logged_rearm_failure = true;
-                                warn!("edge strip was closed again while re-arming; retrying");
-                            }
+                            info!(output_id = bound_id, surf_w, surf_h, "edge strip re-armed");
+                        } else if !logged_rearm_failure {
+                            logged_rearm_failure = true;
+                            warn!("edge strip re-arm has no configured output; retrying");
                         }
                     }
 
@@ -1975,7 +2037,11 @@ mod capture {
 
     #[cfg(test)]
     mod arm_tests {
-        use super::{step_capture, ArmEffects, ArmPhase, CaptureSignal};
+        use super::super::aether_wayland_output_epoch_next;
+        use super::{
+            accept_rearm, aether_edge_capture_rearm_mapped, step_capture, ArmEffects, ArmPhase,
+            CaptureSignal, CaptureState,
+        };
 
         fn apply(phase: &mut ArmPhase, signal: CaptureSignal) -> ArmEffects {
             let (next, effects) = step_capture(*phase, signal);
@@ -2095,6 +2161,66 @@ mod capture {
             assert_eq!(phase, ArmPhase::Armed);
             let leave = apply(&mut phase, CaptureSignal::EdgeLeave);
             assert!(!leave.send_leave && !leave.log_release);
+        }
+
+        #[test]
+        fn zero_output_rearm_retries_until_real_output_configures() {
+            // HDMI drop: the layout substitutes monitor id 0, no wl_output
+            // is bound, and KWin never configures the strip. Each attempt
+            // stays disarmed so the 500 ms loop tries again. The same
+            // 3840x2160 output then comes back and the configure sticks.
+            let mut state = CaptureState::default();
+            state.phase = ArmPhase::Disarmed;
+            state.rearm_needed = true;
+
+            assert!(!accept_rearm(&mut state, 0, false, 0, 0, false, true));
+            assert!(state.rearm_needed);
+            assert_eq!(state.phase, ArmPhase::Disarmed);
+
+            // Global is back, but the round-trip produced no configure.
+            assert!(!accept_rearm(&mut state, 84, true, 0, 0, false, true));
+            assert!(state.rearm_needed);
+            assert_eq!(state.phase, ArmPhase::Disarmed);
+
+            // Configured, then closed before the round-trip returned.
+            assert!(!accept_rearm(&mut state, 84, true, 8, 2160, true, true));
+            assert!(state.rearm_needed);
+            assert_eq!(state.phase, ArmPhase::Disarmed);
+
+            // C reported failure. Do not clear the retry on stale size.
+            assert!(!accept_rearm(&mut state, 84, true, 8, 2160, false, false));
+            assert!(state.rearm_needed);
+
+            assert!(accept_rearm(&mut state, 84, true, 8, 2160, false, true));
+            assert!(!state.rearm_needed);
+            assert_eq!(state.phase, ArmPhase::Armed);
+        }
+
+        #[test]
+        fn rearm_mapped_rejects_placeholder_and_zero_size() {
+            assert!(!unsafe { aether_edge_capture_rearm_mapped(0, false, 0, 0, false) });
+            assert!(!unsafe { aether_edge_capture_rearm_mapped(0, true, 8, 2160, false) });
+            assert!(!unsafe { aether_edge_capture_rearm_mapped(84, true, 0, 2160, false) });
+            assert!(!unsafe { aether_edge_capture_rearm_mapped(84, true, 8, 0, false) });
+            assert!(!unsafe { aether_edge_capture_rearm_mapped(84, false, 8, 2160, false) });
+            assert!(!unsafe { aether_edge_capture_rearm_mapped(84, true, 8, 2160, true) });
+            assert!(unsafe { aether_edge_capture_rearm_mapped(84, true, 8, 2160, false) });
+        }
+
+        #[test]
+        fn same_resolution_hotplug_bumps_epoch_on_add_and_remove() {
+            // A repeated 3840x2160 geometry event does not bump. Removing
+            // the wl_output and adding it back at that same mode does.
+            let epoch = unsafe { aether_wayland_output_epoch_next(7, false, false) };
+            assert_eq!(epoch, 7);
+            let epoch = unsafe { aether_wayland_output_epoch_next(epoch, true, false) };
+            assert_eq!(epoch, 8);
+            let epoch = unsafe { aether_wayland_output_epoch_next(epoch, true, false) };
+            assert_eq!(epoch, 9);
+            let epoch = unsafe { aether_wayland_output_epoch_next(epoch, false, true) };
+            assert_eq!(epoch, 10);
+            let epoch = unsafe { aether_wayland_output_epoch_next(epoch, false, false) };
+            assert_eq!(epoch, 10);
         }
 
         #[test]

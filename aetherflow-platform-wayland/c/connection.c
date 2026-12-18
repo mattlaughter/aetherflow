@@ -49,10 +49,24 @@ struct AetherOutputEntry {
     AetherWaylandCtx *ctx;
 };
 
+uint32_t
+aether_wayland_output_epoch_next(uint32_t epoch, bool global_add_or_remove,
+    bool value_changed)
+{
+    /* Same 3840x2160 on a new global is still a layout change. A repeated
+     * geometry event for an output we already track is not. */
+    if (global_add_or_remove || value_changed)
+        return epoch + 1;
+    return epoch;
+}
+
 static void
 bump_output_epoch(struct AetherOutputEntry *entry)
 {
-    if (entry && entry->ctx) entry->ctx->output_epoch++;
+    if (entry && entry->ctx) {
+        entry->ctx->output_epoch = aether_wayland_output_epoch_next(
+            entry->ctx->output_epoch, false, true);
+    }
 }
 
 #define AETHER_OUTPUT_INITIAL_CAPACITY 4
@@ -246,7 +260,11 @@ static void registry_global(void *data, struct wl_registry *registry,
              * geometry too; aether_wayland_connect()'s second pass only
              * covers outputs that existed at startup. */
             attach_xdg_output(ctx, entry);
-            ctx->output_epoch++;
+            /* Always, even when the mode matches the output that just
+             * left. Geometry events below will not bump if 3840x2160 and
+             * the origin are unchanged from the stored values. */
+            ctx->output_epoch = aether_wayland_output_epoch_next(
+                ctx->output_epoch, true, false);
         }
     }
 }
@@ -265,7 +283,8 @@ static void registry_global_remove(void *data, struct wl_registry *registry,
         struct AetherOutputEntry *entry = ctx->outputs[i];
         if (entry->global_name != name)
             continue;
-        ctx->output_epoch++;
+        ctx->output_epoch = aether_wayland_output_epoch_next(
+            ctx->output_epoch, true, false);
         if (entry->xdg_output)
             zxdg_output_v1_destroy(entry->xdg_output);
         if (entry->output)
