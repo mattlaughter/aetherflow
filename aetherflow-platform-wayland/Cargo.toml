@@ -14,6 +14,9 @@ tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.12"
+# Pure-Rust session/system bus client. Already in the lockfile via ashpd.
+# Used only to watch screen-unlock; no libdbus pkg-config required.
+zbus = { version = "5.19", default-features = true }
 
 [build-dependencies]
 cc = "1.0"

@@ -29,6 +29,9 @@
 //!   closes that surface (KWin does this when the screen locker starts),
 //!   drops the pointer lock for good, or changes outputs, capture returns
 //!   to the uncaptured state and a fresh layer-shell strip is created.
+//!   A strip created while the locker is still up can stay mapped after
+//!   unlock and receive no pointer events; unlock therefore forces that
+//!   same destroy-and-recreate even when KWin never sent `closed`.
 //!   Verified
 //!   live end-to-end: a `WaylandInjector` on a *separate* Wayland
 //!   connection driving the real cursor down to the anchored edge produces
@@ -88,6 +91,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{info, warn};
+
+#[cfg(target_os = "linux")]
+mod unlock_watch;
 
 // ============================================================================
 // Raw FFI to the C driver (c/ + build.rs)
@@ -1042,6 +1048,10 @@ mod capture {
         InhibitorInactive,
         /// An output was added, removed, or its geometry changed.
         OutputChanged,
+        /// The session locker became inactive. A strip created while the
+        /// locker was up can stay mapped after unlock and still receive
+        /// no pointer events, and KWin does not send `closed`.
+        ScreenUnlocked,
         /// Peer pushed the pointer back onto this desktop.
         PeerRelease,
         /// A fresh layer surface was created and the compositor kept it.
@@ -1084,7 +1094,8 @@ mod capture {
                 ArmEffects { log_release: true, ..none },
             ),
             (ArmPhase::Captured, CaptureSignal::LayerClosed)
-            | (ArmPhase::Captured, CaptureSignal::OutputChanged) => (
+            | (ArmPhase::Captured, CaptureSignal::OutputChanged)
+            | (ArmPhase::Captured, CaptureSignal::ScreenUnlocked) => (
                 ArmPhase::Disarmed,
                 ArmEffects {
                     send_leave: true,
@@ -1095,8 +1106,10 @@ mod capture {
             ),
             (ArmPhase::Armed, CaptureSignal::LayerClosed)
             | (ArmPhase::Armed, CaptureSignal::OutputChanged)
+            | (ArmPhase::Armed, CaptureSignal::ScreenUnlocked)
             | (ArmPhase::Disarmed, CaptureSignal::LayerClosed)
-            | (ArmPhase::Disarmed, CaptureSignal::OutputChanged) => {
+            | (ArmPhase::Disarmed, CaptureSignal::OutputChanged)
+            | (ArmPhase::Disarmed, CaptureSignal::ScreenUnlocked) => {
                 (ArmPhase::Disarmed, ArmEffects { rearm: true, ..none })
             }
             (ArmPhase::Disarmed, CaptureSignal::Rearmed) => (ArmPhase::Armed, none),
@@ -1193,6 +1206,16 @@ mod capture {
         live
     }
 
+    /// Unlock always asks for a fresh strip, even when the current one
+    /// still looks mapped. If HDMI is still down, `rearm_needed` stays
+    /// set and the existing real-output retry finishes the re-arm.
+    fn apply_screen_unlock(state: &mut CaptureState) -> ArmEffects {
+        let (phase, effects) = step_capture(state.phase, CaptureSignal::ScreenUnlocked);
+        state.phase = phase;
+        state.rearm_needed = true;
+        effects
+    }
+
     // ========================================================================
     // C Callback Trampolines (updated for virtual-desktop-layout)
     // ========================================================================
@@ -1208,6 +1231,11 @@ mod capture {
     /// KWin closes the new strip or never configures it. Retry until a
     /// round-trip reports a non-zero size on a live wl_output.
     const REARM_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+
+    /// Give KWin a moment to tear down `kscreenlocker_greet` before the
+    /// unlock-triggered recreate. A failed first configure still retries
+    /// on [`REARM_BACKOFF`].
+    const UNLOCK_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
 
     const BTN_LEFT: u32 = 0x110;
 
@@ -1866,6 +1894,8 @@ mod capture {
                 // REARM_BACKOFF before trying again.
                 let mut last_rearm_attempt = std::time::Instant::now() - REARM_BACKOFF;
                 let mut logged_rearm_failure = false;
+                let mut unlock_watch = crate::unlock_watch::UnlockWatch::start();
+                let mut unlock_settle_until: Option<std::time::Instant> = None;
 
                 // Dispatch loop.
                 while running.load(Ordering::SeqCst) {
@@ -1907,6 +1937,32 @@ mod capture {
                         apply_uncapture(&cb_ctx, edge_ec, effects, release_at_bp);
                     }
 
+                    if unlock_watch.take_unlock() {
+                        let release_at_bp;
+                        let effects;
+                        {
+                            let mut st = cb_ctx.state.lock().unwrap();
+                            release_at_bp = st.last_along_bp;
+                            effects = apply_screen_unlock(&mut st);
+                        }
+                        apply_uncapture(&cb_ctx, edge_ec, effects, release_at_bp);
+                        unlock_settle_until =
+                            Some(std::time::Instant::now() + UNLOCK_SETTLE);
+                        logged_rearm_failure = false;
+                        info!("screen unlocked; re-arming edge strip");
+                    }
+
+                    let settling = unlock_settle_until
+                        .is_some_and(|until| std::time::Instant::now() < until);
+                    if !settling {
+                        if unlock_settle_until.take().is_some() {
+                            // First recreate after unlock should not wait
+                            // out a leftover HDMI backoff.
+                            last_rearm_attempt =
+                                std::time::Instant::now() - REARM_BACKOFF;
+                        }
+                    }
+
                     let (needs_rearm, still_captured) = {
                         let st = cb_ctx.state.lock().unwrap();
                         (
@@ -1914,7 +1970,7 @@ mod capture {
                             st.phase == ArmPhase::Captured,
                         )
                     };
-                    if needs_rearm && last_rearm_attempt.elapsed() >= REARM_BACKOFF {
+                    if !settling && needs_rearm && last_rearm_attempt.elapsed() >= REARM_BACKOFF {
                         if still_captured {
                             let release_at_bp;
                             let effects;
@@ -1974,6 +2030,8 @@ mod capture {
                     }
                     info!(along_bp, "released pointer back to the local desktop");
                 }
+
+                unlock_watch.stop();
 
                 // Cleanup.
                 for &ec in &ecs {
@@ -2039,8 +2097,8 @@ mod capture {
     mod arm_tests {
         use super::super::aether_wayland_output_epoch_next;
         use super::{
-            accept_rearm, aether_edge_capture_rearm_mapped, step_capture, ArmEffects, ArmPhase,
-            CaptureSignal, CaptureState,
+            accept_rearm, aether_edge_capture_rearm_mapped, apply_screen_unlock, step_capture,
+            ArmEffects, ArmPhase, CaptureSignal, CaptureState,
         };
 
         fn apply(phase: &mut ArmPhase, signal: CaptureSignal) -> ArmEffects {
@@ -2229,6 +2287,77 @@ mod capture {
             let enter = apply(&mut phase, CaptureSignal::EdgeEnter { lock_ok: true });
             assert!(!enter.send_enter);
             assert_eq!(phase, ArmPhase::Disarmed);
+        }
+
+        #[test]
+        fn screen_unlock_while_armed_rearms_without_leave() {
+            // HDMI came back and the strip re-armed during the lock.
+            // Unlock must recreate even though the surface still looks
+            // mapped and KWin never sent closed.
+            let mut phase = ArmPhase::Armed;
+            let unlocked = apply(&mut phase, CaptureSignal::ScreenUnlocked);
+            assert!(!unlocked.send_leave && !unlocked.log_release && unlocked.rearm);
+            assert_eq!(phase, ArmPhase::Disarmed);
+            apply(&mut phase, CaptureSignal::Rearmed);
+            assert_eq!(phase, ArmPhase::Armed);
+        }
+
+        #[test]
+        fn screen_unlock_while_captured_leaves_and_rearms() {
+            let mut phase = ArmPhase::Armed;
+            apply(&mut phase, CaptureSignal::EdgeEnter { lock_ok: true });
+            let unlocked = apply(&mut phase, CaptureSignal::ScreenUnlocked);
+            assert!(unlocked.send_leave && unlocked.log_release && unlocked.rearm);
+            assert_eq!(phase, ArmPhase::Disarmed);
+        }
+
+        #[test]
+        fn screen_unlock_while_disarmed_keeps_rearm_pending() {
+            let mut phase = ArmPhase::Disarmed;
+            let unlocked = apply(&mut phase, CaptureSignal::ScreenUnlocked);
+            assert!(!unlocked.send_leave && unlocked.rearm);
+            assert_eq!(phase, ArmPhase::Disarmed);
+        }
+
+        #[test]
+        fn unlock_with_hdmi_already_up_recreates_then_arms() {
+            // The 07:59 case: strip re-armed on the real output while
+            // locked, then unlock. Force a fresh re-arm; a configured
+            // real output sticks.
+            let mut state = CaptureState::default();
+            state.phase = ArmPhase::Armed;
+            state.rearm_needed = false;
+
+            let effects = apply_screen_unlock(&mut state);
+            assert!(effects.rearm);
+            assert!(state.rearm_needed);
+            assert_eq!(state.phase, ArmPhase::Disarmed);
+
+            assert!(accept_rearm(&mut state, 92, true, 8, 2160, false, true));
+            assert!(!state.rearm_needed);
+            assert_eq!(state.phase, ArmPhase::Armed);
+        }
+
+        #[test]
+        fn unlock_while_hdmi_still_down_keeps_rearm_pending() {
+            // Unlock raced the reconnect: no real wl_output yet. Stay
+            // pending so the 5ce447e real-output guard finishes later.
+            let mut state = CaptureState::default();
+            state.phase = ArmPhase::Armed;
+
+            apply_screen_unlock(&mut state);
+            assert!(state.rearm_needed);
+
+            assert!(!accept_rearm(&mut state, 0, false, 0, 0, false, true));
+            assert!(state.rearm_needed);
+            assert_eq!(state.phase, ArmPhase::Disarmed);
+
+            assert!(!accept_rearm(&mut state, 92, true, 0, 0, false, true));
+            assert!(state.rearm_needed);
+
+            assert!(accept_rearm(&mut state, 92, true, 8, 2160, false, true));
+            assert!(!state.rearm_needed);
+            assert_eq!(state.phase, ArmPhase::Armed);
         }
     }
 
