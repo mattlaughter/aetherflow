@@ -42,9 +42,10 @@ struct AetherWaylandCtx {
     struct AetherOutputEntry **outputs;
     int output_count;
     int output_capacity;
-    /* Incremented when an output is added, removed, or its geometry
-     * actually changes. Capture compares this so a modeset or hotplug
-     * re-pins the edge strip. Not bumped for repeated identical events. */
+    /* Incremented when a wl_output global is added or removed, or when
+     * its geometry actually changes. Add and remove always count, even
+     * when the monitor returns at the same 3840x2160, so capture re-pins
+     * the edge strip. Repeated identical geometry events do not bump. */
     uint32_t output_epoch;
 };
 
@@ -94,6 +95,13 @@ int aether_wayland_get_monitors(const AetherWaylandCtx *ctx,
 
 // See AetherWaylandCtx.output_epoch. 0 if ctx is NULL.
 uint32_t aether_wayland_output_epoch(const AetherWaylandCtx *ctx);
+
+// Next epoch after one output event. A wl_output global add or remove
+// always advances it (`global_add_or_remove`), including a monitor that
+// comes back at the same position and the same 3840x2160. A geometry or
+// mode update advances it only when `value_changed` is true.
+uint32_t aether_wayland_output_epoch_next(uint32_t epoch,
+    bool global_add_or_remove, bool value_changed);
 
 
 // Virtual pointer
@@ -171,9 +179,10 @@ struct zwp_pointer_constraints_v1 *aether_edge_capture_get_pointer_constraints(c
 // pointer crosses in or out of the 1px-wide strip along that edge.
 //
 // `output_id` is the wl_output global name (AetherMonitorInfo.id) of the
-// monitor the strip must sit on, or 0 to let the compositor choose. With
-// several monitors this matters: the strip only touches the desktop's outer
-// edge if it is pinned to the outermost monitor in that direction.
+// monitor the strip must sit on. 0 is the placeholder used when the
+// compositor has no outputs; start fails without calling get_layer_surface.
+// With several monitors the strip only touches the desktop's outer edge if
+// it is pinned to the outermost monitor in that direction.
 bool aether_edge_capture_start(struct edge_capture *ec, AetherWaylandCtx *ctx,
     enum aether_edge edge, uint32_t output_id,
     aether_edge_capture_callback callback, void *user_data);
@@ -189,12 +198,26 @@ void aether_edge_capture_set_lost_callback(struct edge_capture *ec,
 bool aether_edge_capture_strip_closed(const struct edge_capture *ec);
 
 /* Destroy the current layer surface (if any) and create a fresh one on
- * `output_id` (0 = compositor chooses). Round-trips so a compositor that
- * immediately closes the new surface (screen still locked) is visible to
- * the caller via aether_edge_capture_strip_closed(). The seat pointer and
+ * `output_id`. Returns false when `output_id` is 0, the id does not name a
+ * live wl_output, the round-trip closes the surface, or that round-trip
+ * does not deliver a configure with non-zero width and height. Does not
+ * call get_layer_surface in the no-output cases. The seat pointer and
  * keyboard listeners are left in place. */
 bool aether_edge_capture_rearm(struct edge_capture *ec, AetherWaylandCtx *ctx,
     uint32_t output_id);
+
+/* True only when a real output was bound and the compositor configured a
+ * non-zero strip that is still open. `output_id` 0 is never enough. */
+bool aether_edge_capture_rearm_mapped(uint32_t output_id, bool output_bound,
+    uint32_t surf_w, uint32_t surf_h, bool closed);
+
+/* wl_output global name the strip was last bound to, or 0 if it was not. */
+uint32_t aether_edge_capture_output_id(const struct edge_capture *ec);
+
+/* Configured layer-surface size from the last configure event. 0×0 until
+ * the compositor maps the strip. Either pointer may be NULL. */
+void aether_edge_capture_configured_size(const struct edge_capture *ec,
+    uint32_t *width, uint32_t *height);
 
 // Looks up the wl_output for a global name (NULL if unknown or id == 0).
 struct wl_output *aether_wayland_output_by_id(const AetherWaylandCtx *ctx, uint32_t id);
