@@ -11,21 +11,76 @@
 //! Capture startup never depends on D-Bus.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tracing::{info, warn};
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::OwnedObjectPath;
 
-/// How long the watcher sleeps between subscribe retries when the locker
-/// name is not on the bus yet, and between shutdown polls.
-const RETRY: Duration = Duration::from_millis(250);
+/// Wait before the first subscribe retry, for a locker name that is not
+/// on the bus yet. Doubles after each failure up to [`RETRY_MAX`], because
+/// some desktops never provide a usable unlock signal.
+const RETRY_FIRST: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// `stop` and `conn` share one lock so shutdown cannot fall between the
+/// watcher checking the flag and publishing its connection. A connection
+/// missed that way would never be closed, and `stop` would join forever.
+#[derive(Default)]
+struct Link {
+    stop: bool,
+    conn: Option<Connection>,
+}
+
+#[derive(Default)]
+struct Shared {
+    unlocked: AtomicBool,
+    link: Mutex<Link>,
+    wake: Condvar,
+}
+
+impl Shared {
+    /// Hand `conn` to `request_stop` so it can close it. False when the
+    /// watcher is already stopping and must not start to listen.
+    fn publish(&self, conn: &Connection) -> bool {
+        let mut link = self.link.lock().unwrap();
+        if link.stop {
+            return false;
+        }
+        link.conn = Some(conn.clone());
+        true
+    }
+
+    fn stopping(&self) -> bool {
+        self.link.lock().unwrap().stop
+    }
+
+    /// Wait out a retry delay, or less when asked to stop. True to stop.
+    fn wait_or_stop(&self, delay: Duration) -> bool {
+        let link = self.link.lock().unwrap();
+        let (link, _) = self
+            .wake
+            .wait_timeout_while(link, delay, |link| !link.stop)
+            .unwrap();
+        link.stop
+    }
+
+    fn request_stop(&self) {
+        let conn = {
+            let mut link = self.link.lock().unwrap();
+            link.stop = true;
+            link.conn.take()
+        };
+        self.wake.notify_all();
+        if let Some(conn) = conn {
+            let _ = conn.close();
+        }
+    }
+}
 
 pub struct UnlockWatch {
-    unlocked: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    conn: Arc<Mutex<Option<Connection>>>,
+    shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -33,39 +88,27 @@ impl UnlockWatch {
     /// Start the watcher thread. Always succeeds: a missing bus is logged
     /// and `take_unlock` stays false.
     pub fn start() -> Self {
-        let unlocked = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let conn = Arc::new(Mutex::new(None));
+        let shared = Arc::new(Shared::default());
         let thread = {
-            let unlocked = unlocked.clone();
-            let stop = stop.clone();
-            let conn = conn.clone();
+            let shared = shared.clone();
             thread::Builder::new()
                 .name("aetherflow-unlock".into())
-                .spawn(move || watch_loop(unlocked, stop, conn))
+                .spawn(move || watch_loop(&shared))
                 .ok()
         };
         if thread.is_none() {
             warn!("screen unlock watcher thread failed to start; edge strip will not auto-rearm on unlock");
         }
-        Self {
-            unlocked,
-            stop,
-            conn,
-            thread,
-        }
+        Self { shared, thread }
     }
 
     /// True once per unlock. The capture loop forces a fresh strip.
     pub fn take_unlock(&self) -> bool {
-        self.unlocked.swap(false, Ordering::SeqCst)
+        self.shared.unlocked.swap(false, Ordering::SeqCst)
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(conn) = self.conn.lock().unwrap().take() {
-            let _ = conn.close();
-        }
+        self.shared.request_stop();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -78,63 +121,70 @@ impl Drop for UnlockWatch {
     }
 }
 
-fn watch_loop(
-    unlocked: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    conn_slot: Arc<Mutex<Option<Connection>>>,
-) {
+fn next_retry(delay: Duration) -> Duration {
+    (delay * 2).min(RETRY_MAX)
+}
+
+fn watch_loop(shared: &Shared) {
+    let mut delay = RETRY_FIRST;
+    // One warning per outage, not one per retry.
     let mut logged_unavailable = false;
-    while !stop.load(Ordering::SeqCst) {
-        match attach_and_listen(&unlocked, &stop, &conn_slot) {
+    while !shared.stopping() {
+        let wait = match attach_and_listen(shared, logged_unavailable) {
             Ok(()) => {
                 // Listener ended (bus closed or locker name vanished).
                 // Retry unless capture is shutting down.
+                delay = RETRY_FIRST;
+                logged_unavailable = false;
+                RETRY_FIRST
             }
             Err(e) => {
-                if !logged_unavailable {
+                // Closing the connection to stop also ends up here.
+                if !logged_unavailable && !shared.stopping() {
                     logged_unavailable = true;
                     warn!(
                         error = %e,
                         "screen unlock watcher unavailable; edge strip will not auto-rearm on unlock"
                     );
                 }
+                let wait = delay;
+                delay = next_retry(delay);
+                wait
             }
-        }
-        if stop.load(Ordering::SeqCst) {
+        };
+        if shared.wait_or_stop(wait) {
             break;
         }
-        thread::sleep(RETRY);
     }
 }
 
-fn attach_and_listen(
-    unlocked: &AtomicBool,
-    stop: &AtomicBool,
-    conn_slot: &Mutex<Option<Connection>>,
-) -> zbus::Result<()> {
+/// `quiet` drops the fallback warning on a retry that already logged it.
+fn attach_and_listen(shared: &Shared, quiet: bool) -> zbus::Result<()> {
     if let Ok(conn) = Connection::session() {
-        *conn_slot.lock().unwrap() = Some(conn.clone());
-        match listen_screensaver(&conn, unlocked, stop) {
+        if !shared.publish(&conn) {
+            return Ok(());
+        }
+        match listen_screensaver(&conn, shared) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                warn!(
-                    error = %e,
-                    "org.freedesktop.ScreenSaver unlock listen failed; trying login1 Unlock"
-                );
+                if !quiet && !shared.stopping() {
+                    warn!(
+                        error = %e,
+                        "org.freedesktop.ScreenSaver unlock listen failed; trying login1 Unlock"
+                    );
+                }
             }
         }
     }
 
     let conn = Connection::system()?;
-    *conn_slot.lock().unwrap() = Some(conn.clone());
-    listen_login1(&conn, unlocked, stop)
+    if !shared.publish(&conn) {
+        return Ok(());
+    }
+    listen_login1(&conn, shared)
 }
 
-fn listen_screensaver(
-    conn: &Connection,
-    unlocked: &AtomicBool,
-    stop: &AtomicBool,
-) -> zbus::Result<()> {
+fn listen_screensaver(conn: &Connection, shared: &Shared) -> zbus::Result<()> {
     let proxy = Proxy::new(
         conn,
         "org.freedesktop.ScreenSaver",
@@ -149,7 +199,7 @@ fn listen_screensaver(
         "screen unlock watcher attached; listening for org.freedesktop.ScreenSaver ActiveChanged"
     );
     for msg in signals {
-        if stop.load(Ordering::SeqCst) {
+        if shared.stopping() {
             break;
         }
         let active: bool = match msg.body().deserialize() {
@@ -157,17 +207,13 @@ fn listen_screensaver(
             Err(_) => continue,
         };
         if !active {
-            unlocked.store(true, Ordering::SeqCst);
+            shared.unlocked.store(true, Ordering::SeqCst);
         }
     }
     Ok(())
 }
 
-fn listen_login1(
-    conn: &Connection,
-    unlocked: &AtomicBool,
-    stop: &AtomicBool,
-) -> zbus::Result<()> {
+fn listen_login1(conn: &Connection, shared: &Shared) -> zbus::Result<()> {
     let session_id = std::env::var("XDG_SESSION_ID").unwrap_or_default();
     if session_id.is_empty() {
         return Err(zbus::Error::Failure(
@@ -194,10 +240,60 @@ fn listen_login1(
         "screen unlock watcher attached; listening for org.freedesktop.login1.Session Unlock"
     );
     for _msg in signals {
-        if stop.load(Ordering::SeqCst) {
+        if shared.stopping() {
             break;
         }
-        unlocked.store(true, Ordering::SeqCst);
+        shared.unlocked.store(true, Ordering::SeqCst);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Runs with or without a session bus. Without one, the watcher is in
+    /// its retry wait instead of connecting, and stop must still return.
+    #[test]
+    fn stop_returns_while_the_watcher_is_still_connecting() {
+        for micros in (0..4000).step_by(100) {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let mut watch = UnlockWatch::start();
+                thread::sleep(Duration::from_micros(micros));
+                watch.stop();
+                let _ = tx.send(());
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+                "stop() hung when called {micros} us after start()"
+            );
+        }
+    }
+    #[test]
+    fn retry_delay_doubles_up_to_the_cap() {
+        let mut delay = RETRY_FIRST;
+        let mut total = Duration::ZERO;
+        for _ in 0..12 {
+            total += delay;
+            delay = next_retry(delay);
+        }
+        assert_eq!(delay, RETRY_MAX);
+        // A desktop with no unlock signal: 12 attempts span minutes.
+        assert!(total > Duration::from_secs(120));
+    }
+
+    #[test]
+    fn stop_cuts_a_long_retry_wait_short() {
+        let shared = Arc::new(Shared::default());
+        let (tx, rx) = mpsc::channel();
+        let waiter = shared.clone();
+        thread::spawn(move || {
+            let _ = tx.send(waiter.wait_or_stop(RETRY_MAX));
+        });
+        thread::sleep(Duration::from_millis(20));
+        shared.request_stop();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Ok(true));
+    }
 }
